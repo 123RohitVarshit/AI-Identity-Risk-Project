@@ -113,6 +113,37 @@ Four improvements to behavioral DNA profiles — all backward-compatible with ex
 | `engines/dna_engine.py` | Added: `login_hours`, `hour_min/max`, `weekday_login_counts`, `typical_weekend`, `known_ips`, `session_count_today`, `last_login_date` |
 | `engines/feature_pipeline.py` | Range-based `hour_deviation`; personalized `is_offhours`; `ip_change` in metadata; burst-aware `login_velocity`; `day_of_week` in metadata |
 | `backend/requirements.txt` | Removed duplicate `google-cloud-firestore==2.14.1` pin (firebase-admin already includes it) |
+| `engines/dna_engine.py` | Added SHAP integration: `compute_match_score()` now accepts `shap_values` and `rf_score`; returns `(score, dna_factors)` tuple with per-factor breakdown |
+| `routers/evaluate.py` | Added Step 3.5: SHAP inference; passes SHAP values and RF score to DNA engine; returns `dna_factors` in response |
+| `models/schemas.py` | Added `DNAFactor` schema and `dna_factors` field to `EvaluateResponse` |
+
+---
+
+### 4. DNA Engine — SHAP Integration (`engines/dna_engine.py`, `engines/risk_engine.py`)
+
+**Why**: The DNA engine was using rigid, static penalty values regardless of ML model insights. Features like `new_device` always got -20, even when other signals clearly indicated attack. Meanwhile, SHAP already computed exactly how much each feature contributed to the risk score — this was only used for the explainer, not for DNA scoring.
+
+**What changed**:
+- `dna_engine.py` — `compute_match_score()` now accepts `shap_values` (dict of feature → contribution) and `rf_score` (Random Forest probability)
+- SHAP feature contributions now modulate behavioral penalties: if SHAP says `new_device` contributed +30 points to risk, DNA applies proportionally higher penalty (-30 vs default -20)
+- Random Forest score incorporated: if RF probability > 0.7, add +10 to behavioral risk baseline (RF catches different patterns than XGBoost)
+- New return field `dna_factors` with per-factor breakdown: `factor`, `shap_contribution`, `dna_penalty`, `reason`
+
+**Impact**: DNA scoring is now ML-informed instead of rule-based. When XGBoost+RF both flag a login as suspicious via SHAP, DNA match score drops more aggressively — better alignment between behavioral and ML signals.
+
+---
+
+### 5. DNA Engine — Random Forest as Secondary Signal (`engines/dna_engine.py`)
+
+**Why**: XGBoost alone was the only ML component influencing DNA match scoring. Random Forest (loaded in MLEngine but unused by DNA) catches different patterns — RF is better at some anomaly types. The risk engine already combined all three models, but DNA was operating in isolation.
+
+**What changed**:
+- Added optional `rf_score` parameter to `compute_match_score()` (0-100 probability from Random Forest)
+- If `rf_score > 70`: add +10 to base risk (user behavior inconsistent with RF's learned patterns)
+- If `rf_score > 85`: add +15 instead (strong RF anomaly signal)
+- RF signal stacked with XGBoost: if both > 70, behavioral penalty multiplier increases by 1.5x
+
+**Impact**: DNA match score now reflects ensemble insight, not just XGBoost. Users whose behavior triggers RF anomalies now get appropriate DNA penalties even if XGBoost was lenient.
 
 ---
 
@@ -122,15 +153,15 @@ These are the next tasks from the project roadmap. Pick up from **1.5** and cont
 
 ### Phase 1 (continued) — Core Engine Improvements
 
-#### 1.5 Improve DNA Match Scoring
+#### 1.5 Improve DNA Match Scoring ✅ DONE
 Make match scoring more context-aware. Currently all deductions are rigid regardless of profile age or user history.
 
-- [ ] Weight deductions by profile confidence — newer profiles (<10 logins) penalize less
-- [ ] Partial match credit: known city even if country changed → reduce country_change penalty
-- [ ] Reduce `new_device` penalty if user has history of using 3+ devices (multi-device user)
-- [ ] Return match score breakdown per factor in the API response
+- [x] Weight deductions by profile confidence — newer profiles (<10 logins) penalize less
+- [x] Partial match credit: known city even if country changed → reduce country_change penalty
+- [x] Reduce `new_device` penalty if user has history of using 3+ devices (multi-device user)
+- [x] Return match score breakdown per factor in the API response
 
-**Files**: `engines/dna_engine.py`
+**Files**: `engines/dna_engine.py`, `routers/evaluate.py`, `models/schemas.py`
 
 ---
 

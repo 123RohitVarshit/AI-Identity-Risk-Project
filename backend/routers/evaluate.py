@@ -4,11 +4,12 @@ from middleware.api_key_auth import verify_api_key
 from middleware.rate_limiter import check_rate_limit
 from middleware.tenant_context import set_tenant
 from engines.feature_pipeline import build_features
-from engines.ml_engine import ml_engine
+from engines.ml_engine import ml_engine, FEATURES
 from engines.dna_engine import DNAEngine
 from engines.risk_engine import RiskEngine
 from engines.graph_engine import get_graph_engine, ROLE_CLEARANCE
 from engines.llm_explainer import LLMExplainer
+from engines.shap_explainer import SHAPExplainer
 from services.tenant_service import TenantService
 from services.usage_service import UsageService
 from services.webhook_service import WebhookService
@@ -16,6 +17,7 @@ from utils.hashing import generate_request_id
 from datetime import datetime
 import time
 import asyncio
+import numpy as np
 
 router = APIRouter(prefix="/v1", tags=["Risk Evaluation"])
 
@@ -74,10 +76,41 @@ async def evaluate_login(
 
         # === Step 3: ML model inference ===
         ml_scores = ml_engine.predict(features)
+        
+        rf_score = ml_scores.get("random_forest", 0.0)
 
-        # === Step 4: DNA match score ===
-        dna_match = DNAEngine.compute_match_score(
-            dna_profile, features, metadata
+        # === Step 3.5: SHAP feature contributions ===
+        shap_values = {}
+        try:
+            import numpy as np
+            scaler = ml_engine.scaler
+            feature_array = np.array([[features.get(f, 0.0) for f in FEATURES]])
+            if scaler:
+                feature_array_scaled = scaler.transform(feature_array)
+            else:
+                feature_array_scaled = feature_array
+            
+            xgb_model = ml_engine.xgb_model
+            if xgb_model:
+                shap_exp = SHAPExplainer()
+                shap_exp.load_model(xgb_model)
+                shap_result = shap_exp.explain(
+                    feature_vector=feature_array_scaled[0],
+                    feature_names=FEATURES,
+                    risk_score=ml_scores.get("xgboost", 0.0),
+                    decision="",
+                    xgb_probability=ml_scores.get("xgboost", 0.0) / 100.0
+                )
+                if shap_result and not shap_result.is_fallback:
+                    for f in shap_result.all_factors:
+                        shap_values[f["feature"]] = f["contribution"]
+        except Exception:
+            pass
+
+        # === Step 4: DNA match score (with SHAP + RF) ===
+        metadata["xgb_score"] = ml_scores.get("xgboost", 0.0)
+        dna_match, dna_factors = DNAEngine.compute_match_score(
+            dna_profile, features, metadata, shap_values, rf_score
         )
 
         # === Step 5: Graph Engine — privilege/RBAC risk ===
@@ -189,6 +222,7 @@ async def evaluate_login(
             explanation=explanation,
             risk_factors=risk_factors,
             dna_match=dna_match,
+            dna_factors=dna_factors,
             is_new_user=is_new_user,
             processing_time_ms=processing_time_ms,
             request_id=request_id,

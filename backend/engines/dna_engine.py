@@ -27,59 +27,136 @@ class DNAEngine:
     def compute_match_score(
         profile: Optional[Dict],
         features: Dict,
-        metadata: Dict
-    ) -> float:
+        metadata: Dict,
+        shap_values: Optional[Dict[str, float]] = None,
+        rf_score: Optional[float] = None
+    ) -> tuple[float, List[Dict]]:
         """
         Compare current login against DNA profile.
-        Returns match score 0-100 (100 = perfect match).
+        Returns match score 0-100 (100 = perfect match) and per-factor breakdown.
+        
+        Args:
+            profile: User's behavioral DNA profile
+            features: Engineered features from feature_pipeline
+            metadata: Additional context (IP, country, device, etc.)
+            shap_values: Dict of feature -> SHAP contribution (from SHAPExplainer)
+            rf_score: Random Forest probability 0-100 (from MLEngine)
         
         If no profile exists (new user), returns 50 (neutral).
+        
+        Returns:
+            (match_score, dna_factors) — score and per-factor breakdown
         """
         if profile is None:
-            return 50.0  # New user — neutral score
+            return 50.0, [{"factor": "new_user", "shap_contribution": 0, "dna_penalty": 0, "reason": "New user — no behavioral history"}]
 
         score = 100.0
-        deductions = []
+        dna_factors = []
+        
+        shap_values = shap_values or {}
+        rf_score = rf_score or 0.0
+        
+        base_penalties = {
+            "new_device": 20,
+            "country_change": 25,
+            "impossible_travel": 30,
+            "unusual_hour": 15,
+            "new_ip_same_country": 8,
+            "failed_attempts": 10,
+        }
 
-        # 1. Device check (-20 if new device)
+        def get_shap_factor(feature_name: str) -> float:
+            return abs(shap_values.get(feature_name, 0.0))
+
+        def apply_penalty(feature_name: str, base_penalty: int, reason: str):
+            nonlocal score
+            shap_contrib = get_shap_factor(feature_name)
+            if shap_contrib > 0:
+                shap_multiplier = 1.0 + (shap_contrib / 10.0)
+                actual_penalty = min(base_penalty * shap_multiplier, base_penalty * 2)
+            else:
+                actual_penalty = base_penalty
+            score -= actual_penalty
+            dna_factors.append({
+                "factor": feature_name,
+                "shap_contribution": round(shap_contrib, 2),
+                "dna_penalty": -round(actual_penalty, 1),
+                "reason": reason
+            })
+
         if features.get("new_device", 0) == 1:
-            score -= 20
-            deductions.append(("new_device", -20))
+            apply_penalty("new_device", base_penalties["new_device"], "Login from new/unknown device")
 
-        # 2. Country check (-25 if country changed)
         if features.get("country_change", 0) == 1:
-            score -= 25
-            deductions.append(("country_change", -25))
+            apply_penalty("country_change", base_penalties["country_change"], "Login from different country than usual")
 
-        # 3. Impossible travel (-30)
         if features.get("impossible_travel", 0) == 1:
-            score -= 30
-            deductions.append(("impossible_travel", -30))
+            apply_penalty("impossible_travel", base_penalties["impossible_travel"], "Impossible travel speed detected")
 
-        # 4. Hour deviation (-15 max if far from usual)
         hour_dev = features.get("hour_deviation", 0)
         hour_penalty = hour_dev * 15
-        score -= hour_penalty
         if hour_penalty > 2:
-            deductions.append(("unusual_hour", -round(hour_penalty, 1)))
+            shap_hour = get_shap_factor("hour_deviation")
+            if shap_hour > 0:
+                hour_penalty = min(hour_penalty * (1 + shap_hour / 10), hour_penalty * 2)
+            score -= hour_penalty
+            dna_factors.append({
+                "factor": "unusual_hour",
+                "shap_contribution": round(shap_hour, 2),
+                "dna_penalty": -round(hour_penalty, 1),
+                "reason": f"Login at unusual hour ({metadata.get('hour', '?')})"
+            })
 
-        # 5. IP change check (-8 soft penalty)
-        # Applied only when IP is new BUT country is known
-        # (if country also changed, country_change already covers it with -25)
         ip_change = metadata.get("ip_change", False)
         country_change_flag = features.get("country_change", 0)
         if ip_change and not country_change_flag:
-            score -= 8
-            deductions.append(("new_ip_same_country", -8))
+            apply_penalty("new_ip_same_country", base_penalties["new_ip_same_country"], "New IP in same country")
 
-        # 6. Failed attempts (-10 per attempt, max -30)
         failed = features.get("failed_attempts", 0)
         fail_penalty = min(failed * 10, 30)
-        score -= fail_penalty
         if fail_penalty > 0:
-            deductions.append(("failed_attempts", -fail_penalty))
+            shap_fail = get_shap_factor("failed_norm")
+            if shap_fail > 0:
+                fail_penalty = min(fail_penalty * (1 + shap_fail / 10), fail_penalty * 2)
+            score -= fail_penalty
+            dna_factors.append({
+                "factor": "failed_attempts",
+                "shap_contribution": round(shap_fail, 2),
+                "dna_penalty": -round(fail_penalty, 1),
+                "reason": f"{int(failed)} failed login attempt(s)"
+            })
 
-        return max(0, min(100, score))
+        if rf_score > 85:
+            rf_penalty = 15
+            score -= rf_penalty
+            dna_factors.append({
+                "factor": "rf_anomaly",
+                "shap_contribution": round(rf_score / 10, 2),
+                "dna_penalty": -rf_penalty,
+                "reason": f"Random Forest strongly flags anomaly ({rf_score:.0f}%)"
+            })
+        elif rf_score > 70:
+            rf_penalty = 10
+            score -= rf_penalty
+            dna_factors.append({
+                "factor": "rf_anomaly",
+                "shap_contribution": round(rf_score / 10, 2),
+                "dna_penalty": -rf_penalty,
+                "reason": f"Random Forest flags anomaly ({rf_score:.0f}%)"
+            })
+
+        xgb_score = metadata.get("xgb_score", 0.0)
+        if rf_score > 70 and xgb_score > 70:
+            multi_ml_penalty = 8
+            score -= multi_ml_penalty
+            dna_factors.append({
+                "factor": "multi_ml_anomaly",
+                "shap_contribution": round((rf_score + xgb_score) / 20, 2),
+                "dna_penalty": -multi_ml_penalty,
+                "reason": "Both XGBoost and Random Forest detect anomaly"
+            })
+
+        return max(0, min(100, score)), dna_factors
 
     @staticmethod
     async def update_profile(

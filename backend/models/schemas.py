@@ -118,12 +118,20 @@ class RiskFactor(BaseModel):
     description: str
 
 
+class DNAFactor(BaseModel):
+    factor: str
+    shap_contribution: float
+    dna_penalty: float
+    reason: str
+
+
 class EvaluateResponse(BaseModel):
     decision: Decision
     score: float = Field(..., ge=0, le=100)
     explanation: str
     risk_factors: List[RiskFactor]
     dna_match: float = Field(..., ge=0, le=100)
+    dna_factors: List[DNAFactor] = Field(default_factory=list)
     is_new_user: bool
     processing_time_ms: int
     request_id: str
