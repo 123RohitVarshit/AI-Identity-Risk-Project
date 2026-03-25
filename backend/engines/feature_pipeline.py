@@ -50,8 +50,9 @@ async def build_features(
     is_weekend = 1 if day_of_week >= 5 else 0
 
     # ── 5. is_offhours ───────────────────────────────────────
-    #   Typically: before 6 AM or after 10 PM
+    #   Default: before 6 AM or after 10 PM
     is_offhours = 1 if (hour < 6 or hour >= 22) else 0
+    # Note: personalized using DNA profile below (after profile is loaded)
 
     # ── IP geolocation ───────────────────────────────────────
     ip_info = await lookup_ip(ip)
@@ -90,6 +91,12 @@ async def build_features(
         if known_countries and country not in known_countries:
             country_change = 1
 
+        # ── ip_change (metadata only — not an ML feature) ───────────────
+        # True if this IP has never been seen for this user.
+        # Used by dna_engine for a soft city-level penalty.
+        known_ips = dna_profile.get("known_ips", [])
+        ip_change = ip not in known_ips if known_ips else False
+
         # ── 8. impossible_travel ─────────────────────────────
         last_login = dna_profile.get("last_login", {})
         if last_login:
@@ -107,15 +114,41 @@ async def build_features(
                     pass
 
         # ── 3. hour_deviation ────────────────────────────────
-        avg_hour = dna_profile.get("avg_login_hour", 12.0)
-        raw_diff = abs(hour - avg_hour)
-        hour_deviation = min(raw_diff, 24 - raw_diff) / 12.0  # 0-1
+        # Use range-based check when profile has enough data (>= 3 logins).
+        # Inside [hour_min, hour_max] → 0 deviation.
+        # Outside → how far past the boundary, normalized to 0-1.
+        # Falls back to avg-based formula for new/sparse profiles.
+        hour_min = dna_profile.get("hour_min")
+        hour_max = dna_profile.get("hour_max")
+        if hour_min is not None and hour_max is not None:
+            if hour_min <= hour <= hour_max:
+                hour_deviation = 0.0          # inside normal window
+            else:
+                dist = min(abs(hour - hour_min), abs(hour - hour_max))
+                # wrap-around for night workers (e.g. window 22-2, hour=3)
+                dist = min(dist, 24 - dist)
+                hour_deviation = min(dist / 12.0, 1.0)
+        else:
+            # Sparse profile: distance from rolling average
+            avg_hour = dna_profile.get("avg_login_hour", 12.0)
+            raw_diff = abs(hour - avg_hour)
+            hour_deviation = min(raw_diff, 24 - raw_diff) / 12.0
+
+        # ── Personalize is_offhours using day-of-week pattern ────────────
+        # If this user NEVER logs in on weekends (typical_weekend=False)
+        # treat every weekend login as off-hours, regardless of time.
+        if is_weekend and not dna_profile.get("typical_weekend", True):
+            is_offhours = 1
 
         # ── 12. login_velocity ───────────────────────────────
-        #   Logins per day
+        # Burst-aware: max of historic avg vs today's session rate.
+        # 5+ logins today → velocity=1.0 (catches credential stuffing)
         login_count = dna_profile.get("login_count", 0)
         days_active = dna_profile.get("days_active", 1)
-        login_velocity = min(login_count / max(days_active, 1), 10.0) / 10.0  # 0-1
+        session_count_today = dna_profile.get("session_count_today", 1)
+        historic_velocity = min(login_count / max(days_active, 1), 10.0) / 10.0
+        burst_velocity = min(session_count_today / 5.0, 1.0)  # 5 logins today = max
+        login_velocity = max(historic_velocity, burst_velocity)
 
     # ── 11. privilege_gap ────────────────────────────────────
     privilege_gap = resource_sensitivity * (
@@ -169,6 +202,8 @@ async def build_features(
         "device_fp": device_fp,
         "resource": resource,
         "hour": hour,
+        "day_of_week": day_of_week,
+        "ip_change": ip_change if dna_profile else False,  # needs profile to compare
         "timestamp": dt.isoformat(),
         "is_new_user": dna_profile is None,
     }

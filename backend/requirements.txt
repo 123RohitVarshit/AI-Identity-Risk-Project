@@ -19,4 +19,3 @@ aiohttp==3.9.1
 apscheduler==3.10.4
 mistralai==1.2.5
 firebase-admin==6.5.0
-google-cloud-firestore==2.14.1

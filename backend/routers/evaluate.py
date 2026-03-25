@@ -1,8 +1,3 @@
-# backend/routers/evaluate.py
-"""
-The core evaluation endpoint — /v1/evaluate
-This is what companies call on every login.
-"""
 from fastapi import APIRouter, Depends, Request, HTTPException
 from models.schemas import EvaluateRequest, EvaluateResponse, Decision
 from middleware.api_key_auth import verify_api_key
@@ -12,6 +7,7 @@ from engines.feature_pipeline import build_features
 from engines.ml_engine import ml_engine
 from engines.dna_engine import DNAEngine
 from engines.risk_engine import RiskEngine
+from engines.graph_engine import get_graph_engine, ROLE_CLEARANCE
 from engines.llm_explainer import LLMExplainer
 from services.tenant_service import TenantService
 from services.usage_service import UsageService
@@ -84,16 +80,35 @@ async def evaluate_login(
             dna_profile, features, metadata
         )
 
-        # === Step 5: Risk scoring + decision ===
+        # === Step 5: Graph Engine — privilege/RBAC risk ===
+        role = payload.role  # passed by tenant, defaults to "viewer"
+        resource_history = (
+            dna_profile.get("common_resources", []) if dna_profile else []
+        )
+        clearance_level = ROLE_CLEARANCE.get(role, 1)
+
+        graph_engine = get_graph_engine()
+        graph_result = graph_engine.evaluate(
+            user_id=payload.user_id,
+            role=role,
+            resource=payload.resource,
+            clearance_level=clearance_level,
+            resource_history=resource_history,
+        )
+        graph_risk = graph_result.risk_score  # 0–25, scaled to 0-100 below
+        # Scale graph risk from 0–25 range → 0–100 for consistent weighting
+        graph_risk_scaled = (graph_risk / 25.0) * 100
+
+        # === Step 6: Risk scoring + decision ===
         score, decision, risk_factors = RiskEngine.compute_risk(
             ml_scores=ml_scores,
             dna_match=dna_match,
-            graph_risk=0.0,  # Graph engine optional
+            graph_risk=graph_risk_scaled,
             features=features,
             metadata=metadata
         )
 
-        # === Step 6: LLM explanation (Mistral AI) ===
+        # === Step 7: LLM explanation (Mistral AI) ===
         explanation = await LLMExplainer.explain(
             score=score,
             decision=decision.value,
@@ -102,7 +117,7 @@ async def evaluate_login(
             dna_match=dna_match
         )
 
-        # === Step 7: Update DNA profile (if not blocked) ===
+        # === Step 8: Update DNA profile (if not blocked) ===
         if decision != Decision.BLOCK:
             asyncio.create_task(
                 DNAEngine.update_profile(
@@ -110,7 +125,7 @@ async def evaluate_login(
                 )
             )
 
-        # === Step 8: Log the evaluation ===
+        # === Step 9: Log the evaluation ===
         processing_time_ms = int((time.time() - start_time) * 1000)
 
         log_data = {
@@ -119,6 +134,7 @@ async def evaluate_login(
             "ip": payload.ip,
             "device_fp": payload.device_fp,
             "resource": payload.resource,
+            "role": role,
             "score": score,
             "decision": decision.value,
             "explanation": explanation,
@@ -128,7 +144,14 @@ async def evaluate_login(
             "is_new_user": is_new_user,
             "processing_time_ms": processing_time_ms,
             "ml_scores": ml_scores,
-            "features": features
+            "features": features,
+            "graph": {
+                "risk_score": graph_risk,
+                "permission_ok": graph_result.permission_ok,
+                "privilege_gap": graph_result.privilege_gap,
+                "is_lateral_move": graph_result.is_lateral_move,
+                "explanation": graph_result.explanation,
+            }
         }
 
         # Fire-and-forget: log + usage tracking

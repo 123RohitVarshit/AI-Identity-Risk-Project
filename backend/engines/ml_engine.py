@@ -1,6 +1,7 @@
 # backend/engines/ml_engine.py
 import joblib
 import numpy as np
+import json
 from typing import Dict
 from config.settings import settings
 import os
@@ -31,7 +32,25 @@ class MLEngine:
 
         model_dir = settings.MODEL_DIR
 
-        # Scaler
+        # ── Load model_meta.json for calibration values ──────────────────
+        meta_path = os.path.join(model_dir, "model_meta.json")
+        if os.path.exists(meta_path):
+            with open(meta_path) as f:
+                meta = json.load(f)
+            # Isolation Forest calibration — score_samples reference range
+            self.iso_ref_min = meta.get("iso_ref_min", -0.5)  # most normal
+            self.iso_ref_max = meta.get("iso_ref_max",  0.5)  # most anomalous
+            self.model_version = meta.get("version", "unknown")
+            print(f"✅ model_meta.json loaded (version={self.model_version}, "
+                  f"iso_ref=[{self.iso_ref_min:.4f}, {self.iso_ref_max:.4f}])")
+        else:
+            # Safe fallback — scores will be approximate
+            self.iso_ref_min = -0.5
+            self.iso_ref_max  =  0.5
+            self.model_version = "unknown"
+            print("⚠️ model_meta.json not found — using fallback IF calibration")
+
+        # ── Scaler ────────────────────────────────────────────────────────
         scaler_path = os.path.join(model_dir, "scaler.pkl")
         if os.path.exists(scaler_path):
             self.scaler = joblib.load(scaler_path)
@@ -40,7 +59,7 @@ class MLEngine:
             self.scaler = None
             print("⚠️ Scaler not found")
 
-        # Isolation Forest
+        # ── Isolation Forest ─────────────────────────────────────────────
         iso_path = os.path.join(model_dir, "iso_forest.pkl")
         if os.path.exists(iso_path):
             self.iso_forest = joblib.load(iso_path)
@@ -49,7 +68,7 @@ class MLEngine:
             self.iso_forest = None
             print("⚠️ Isolation Forest not found")
 
-        # XGBoost
+        # ── XGBoost ──────────────────────────────────────────────────────
         xgb_path = os.path.join(model_dir, "xgb_model.pkl")
         if os.path.exists(xgb_path):
             self.xgb_model = joblib.load(xgb_path)
@@ -58,7 +77,7 @@ class MLEngine:
             self.xgb_model = None
             print("⚠️ XGBoost model not found")
 
-        # Random Forest
+        # ── Random Forest ─────────────────────────────────────────────────
         rf_path = os.path.join(model_dir, "rf_model.pkl")
         if os.path.exists(rf_path):
             self.rf_model = joblib.load(rf_path)
@@ -68,7 +87,8 @@ class MLEngine:
             print("⚠️ Random Forest not found")
 
         self._loaded = True
-        print(f"✅ Models loaded. Using {len(FEATURES)} features: {FEATURES}")
+        print(f"✅ All models loaded (v{self.model_version}). "
+              f"Using {len(FEATURES)} features.")
 
     def predict(self, features: Dict) -> Dict[str, float]:
         """
@@ -90,10 +110,21 @@ class MLEngine:
 
         scores: Dict[str, float] = {}
 
-        # Isolation Forest
+        # Isolation Forest — calibrated min-max normalization from model_meta.json
+        # score_samples: more negative = more anomalous, more positive = more normal
+        # iso_ref_min = most-normal sample score seen in training
+        # iso_ref_max = most-anomalous sample score seen in training
         if self.iso_forest:
-            raw = -self.iso_forest.score_samples(feature_array_scaled)[0]
-            scores["isolation_forest"] = float(np.clip((raw + 0.5) * 100, 0, 100))
+            score_sample = self.iso_forest.score_samples(feature_array_scaled)[0]
+            # Normalize: ref_min (most normal) → 0, ref_max (most anomalous) → 100
+            ref_normal   = self.iso_ref_max   # high score_sample = normal
+            ref_anomalous = self.iso_ref_min  # low score_sample = anomalous
+            denom = ref_anomalous - ref_normal
+            if denom != 0:
+                iso_score = (score_sample - ref_normal) / denom * 100
+            else:
+                iso_score = 50.0
+            scores["isolation_forest"] = float(np.clip(iso_score, 0, 100))
 
         # XGBoost
         if self.xgb_model:

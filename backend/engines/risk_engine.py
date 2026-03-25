@@ -11,16 +11,22 @@ from models.schemas import Decision, RiskFactor
 class RiskEngine:
     """
     Weighted combination of all intelligence signals.
-    Risk = w1*IF + w2*XGB + w3*RF + (100 - DNA_match)*w4 + Graph*w5
+
+    ML weights match model_meta.json (v3) training-time optimal values:
+      Risk = 0.60*XGB + 0.20*RF + 0.20*IF  (ML portion)
+           + 0.15*(100 - DNA_match)          (behavioral deviation)
+           + 0.05*Graph                       (privilege/RBAC risk)
+
+    All weights are summed then normalized — no need to sum to 1.0.
     """
 
-    # Ensemble weights
+    # Ensemble weights — ML weights aligned with model_meta.json v3
     WEIGHTS = {
-        "isolation_forest": 0.15,
-        "xgboost": 0.35,
-        "random_forest": 0.30,
-        "dna_inverse": 0.15,     # 100 - DNA match score
-        "graph_risk": 0.05       # Privilege graph risk
+        "isolation_forest": 0.20,   # anomaly detector (meta: w_iso=0.20)
+        "xgboost":          0.60,   # best model, F1=0.98 (meta: w_xgb=0.60)
+        "random_forest":    0.20,   # ensemble stability (meta: w_rf=0.20)
+        "dna_inverse":      0.15,   # 100 - DNA match score (behavioral deviation)
+        "graph_risk":       0.05,   # privilege graph risk (RBAC violations)
     }
 
     @staticmethod

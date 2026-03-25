@@ -90,6 +90,11 @@ class EvaluateRequest(BaseModel):
     device_fp: str = Field(..., description="Device fingerprint string")
     resource: str = Field(default="general", description="Resource being accessed")
     failed_attempts: int = Field(default=0, ge=0, description="Recent failed login count")
+    role: str = Field(
+        default="viewer",
+        description="User's role in your system. Used for privilege graph checks. "
+                    "Valid values: viewer, analyst, developer, hr, manager, admin"
+    )
     user_agent: Optional[str] = None
     timestamp: Optional[str] = None  # ISO format, defaults to now
 
@@ -101,6 +106,7 @@ class EvaluateRequest(BaseModel):
                 "device_fp": "chrome-win-1920x1080",
                 "resource": "financial_data",
                 "failed_attempts": 0,
+                "role": "developer",
                 "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
             }
         }
